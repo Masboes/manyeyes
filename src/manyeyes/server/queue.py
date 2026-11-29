@@ -328,13 +328,32 @@ class Worker:
                     extra_ro = [ctx_dir] + [context_cache_dir(s.data_dir / "context-cache", c[0])
                                             for c in ctx]
             try:
-                await run_job(self.store, s, job, task, work, slots=self.slots,
-                              deadline=deadline, extra_ro=extra_ro, pool=self.logins)
+                result = await run_job(self.store, s, job, task, work, slots=self.slots,
+                                       deadline=deadline, extra_ro=extra_ro, pool=self.logins)
             except TimeoutError:
                 pass   # run_job recorded the job timeout
+            else:
+                self._spend_checks(result.synth)
         finally:
             shutil.rmtree(work, ignore_errors=True)
             shutil.rmtree(ctx_dir, ignore_errors=True)
+
+    def _spend_checks(self, synth) -> None:
+        """Spend and key alerts after a synthesis, in the background: the job is done."""
+        if synth is None or synth.outcome == "skipped":
+            return
+
+        async def check() -> None:
+            from ..spend import key_alert, spend_alerts
+            try:
+                s = effective_settings(self.base, self.store)
+                await asyncio.wait_for(key_alert(self.store, s, synth), ALERTS_TIMEOUT_S)
+                await asyncio.wait_for(spend_alerts(self.store, s), ALERTS_TIMEOUT_S)
+            except Exception as e:  # noqa: BLE001 - the text can contain the address
+                log.warning("spend alerts failed: %s", type(e).__name__)
+        t = asyncio.create_task(check(), name="manyeyes-spend-alerts")
+        self._answers.add(t)
+        t.add_done_callback(self._answers.discard)
 
     async def _update_loop(self) -> None:
         from ..updates import check

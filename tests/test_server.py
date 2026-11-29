@@ -541,3 +541,12 @@ def test_an_api_token_cannot_manage_tokens(client):
     # It still sends jobs.
     assert client.post("/api/jobs/spar", headers=th,
                        json={"prompt": "q", "roster": "codex:1@ok"}).status_code == 202
+
+
+def test_spend_endpoint(client):
+    r = client.post("/api/jobs/spar", headers=H, json={"prompt": "q", "roster": "codex:2@ok"})
+    wait_for(client, r.json()["id"])
+    sp = client.get("/api/spend", headers=H).json()
+    assert {"period", "budget_usd", "total_usd", "level", "sources", "key"} <= set(sp)
+    assert sp["sources"][0]["name"] == "synthesis" and sp["level"] == "none"
+    assert client.get("/api/spend").status_code == 401

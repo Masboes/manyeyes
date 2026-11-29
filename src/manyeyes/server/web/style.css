@@ -824,3 +824,8 @@ select.input {
 
 .set-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .set-fieldset:disabled { opacity: 0.72; }
+
+/* Spend and key warnings on the Stats page. */
+.notice.notice-warn, .notice.notice-bad { padding: 0.6rem 1rem 0.6rem 1.25rem; margin-bottom: 1.25rem; border-left-width: 3px; color: var(--ink); }
+.notice.notice-warn { border-color: var(--blue-text); background: var(--blue-soft); }
+.notice.notice-bad { border-color: var(--fail); background: var(--fail-tint); }

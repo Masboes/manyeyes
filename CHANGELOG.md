@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Synthesis spend on the Stats page: what the synthesis spent on its OpenAI key in this credit period (tokens times the price per model, `spend.prices`), the number of syntheses, and a meter against `spend.budget_usd`. New settings: `spend.budget_usd` (0: no budget), `spend.warn_percent` (80), `spend.period_day` (1), `spend.since` and `spend.prices`. The page warns at `spend.warn_percent` and at the budget, and the server sends one alert to `alerts.url` at each, once per period. manyeyes does not stop at the budget. New endpoint `GET /api/spend`; the spend is a list of sources, so another spender of the same credit can be added later.
+- An alert when OpenAI refuses the synthesis key (HTTP 401) or the credit is used up, and a warning on the Stats page. The alert repeats only after a synthesis succeeded in between. manyeyes never falls back to another key.
+- The synthesis records its cached input tokens (migration 008), which OpenAI bills at a lower price.
+
 ## [1.7.1] — 2026-11-27
 
 ### Added

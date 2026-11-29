@@ -155,6 +155,19 @@ KEYS: tuple[Key, ...] = (
         "longer (such as the weekly window) of a reviewer login reaches this percent. "
         "Once per window period; again after a reset, or after the window drops to 5 points "
         "below this percent. 0: off.", editable=True),
+    Key("spend.budget_usd", float, 0.0, "Server: the dollars the synthesis may spend per credit "
+        "period, on the Stats page and in alerts. manyeyes does not stop at the budget. "
+        "0: no budget (the spend still shows).", editable=True),
+    Key("spend.warn_percent", int, 80, "Server: warn (Stats page and one alert per period) "
+        "when the spend reaches this percent of `spend.budget_usd`. 0: only at the budget.",
+        editable=True),
+    Key("spend.period_day", int, 1, "Day of the month (1-28, UTC) on which a credit period "
+        "of the synthesis key starts.", editable=True),
+    Key("spend.since", str, "", "Count no synthesis spend before this date (`2026-11-29`, "
+        "UTC), for example the day the key changed. Empty: the whole period.", editable=True),
+    Key("spend.prices", list, ["gpt-6.2-sol=2/0.1/10", "gpt-6.1-sol=2/0.1/10"],
+        "Price of each synthesis model in dollars per 1M tokens: "
+        "`model=input/cached input/output`. A model without a price is counted as runs only."),
     Key("retention.days", int, 0, "Delete jobs older than this. 0 keeps everything."),
     Key("retention.keep_telemetry", bool, True, "Keep reviewer telemetry when deleting jobs."),
 )
@@ -396,6 +409,18 @@ def validate(s: Settings) -> None:
                  "limits.user_concurrent_jobs", "usage.interval_min"):
         if s[name] < 0:
             raise ConfigError(f"{name} must be 0 (off or no limit) or more")
+    if s["spend.budget_usd"] < 0:
+        raise ConfigError("spend.budget_usd must be 0 (no budget) or more")
+    if not 0 <= s["spend.warn_percent"] <= 100:
+        raise ConfigError("spend.warn_percent must be 0 to 100")
+    if not 1 <= s["spend.period_day"] <= 28:
+        raise ConfigError("spend.period_day must be 1 to 28")
+    from .spend import parse_prices, parse_since
+    try:
+        parse_prices(s["spend.prices"])
+        parse_since(s["spend.since"])
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
     if not 0 <= s["alerts.usage_percent"] <= 100:
         raise ConfigError("alerts.usage_percent must be 0 (off) to 100")
     if s["alerts.url"]:
