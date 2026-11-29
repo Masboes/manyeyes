@@ -48,6 +48,8 @@ def parse_prices(entries: list[str]) -> dict[str, tuple[float, float, float]]:
         price = (float(m.group(2)), float(m.group(3)), float(m.group(4)))
         if not all(math.isfinite(x) for x in price):
             raise ValueError(f"spend.prices: {e!r} has a price that is too large")
+        if m.group(1) in out:
+            raise ValueError(f"spend.prices: {m.group(1)} has two prices")
         out[m.group(1)] = price
     return out
 
@@ -100,7 +102,10 @@ def synthesis_source(store: Store, prices: dict[str, tuple[float, float, float]]
 
 
 _REFUSED = re.compile(r"^OpenAI API error: (AuthenticationError\b|\w+ \(HTTP 401\b)")
-_NO_CREDIT = re.compile(r"^OpenAI API error: \w+ \(HTTP \d+, insufficient_quota\)")
+_NO_CREDIT = re.compile(
+    r"^OpenAI API error: (\w+ \(HTTP \d+, (insufficient_quota|billing_hard_limit_reached)\)"
+    # The form before 1.8.0: the SDK's own text, with the error body as a dict.
+    r"|RateLimitError: Error code: 429 - \{'error': \{[^{}]*'code': 'insufficient_quota')")
 
 
 def key_problem(detail: str | None) -> str | None:
@@ -121,7 +126,8 @@ def key_state(store: Store, since: float = 0.0) -> dict[str, Any]:
 
     `problem` and `at` come from the newest key failure; `outage` is the time of the
     first one, which names the outage for the alert. A failure of another kind
-    (a timeout) does not hide a key failure: only a successful synthesis ends it.
+    (a timeout) does not hide a key failure: only a run that OpenAI accepted (a
+    success, or a reply with token usage) ends it.
     Runs before `since` (an earlier key) do not count."""
     first = last = None
     for r in store.synth_errors_since_success(since):   # oldest first
@@ -161,7 +167,7 @@ def spend_view(store: Store, settings: Settings, now: float | None = None) -> di
 
 def _reached(total: float, line: float) -> bool:
     """`total >= line`, with room for float error in a sum of many small costs."""
-    return total >= line - 1e-9
+    return total >= line * (1 - 1e-9)
 
 
 def public_view(store: Store, settings: Settings) -> dict[str, Any]:
@@ -196,7 +202,12 @@ async def check(store: Store, settings: Settings, now: float | None = None) -> i
 async def _spend_alerts(store: Store, settings: Settings, now: float | None) -> int:
     """Once per period at the warn level and once at the budget. A new budget rearms both."""
     from .alerts import send
-    if not settings["alerts.url"] or float(settings["spend.budget_usd"]) <= 0:
+    if float(settings["spend.budget_usd"]) <= 0:   # off: setting it again rearms
+        for key in store.alert_states():
+            if key[0] == SPEND_ALERT:
+                store.clear_alert(*key)
+        return 0
+    if not settings["alerts.url"]:
         return 0
     v = spend_view(store, settings, now)
     label = _period_label(v["period"]["start"])

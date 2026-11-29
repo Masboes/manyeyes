@@ -80,6 +80,12 @@ def test_key_problems_are_named():
     assert key_problem("OpenAI API error: APIStatusError (HTTP 401): x") == "refused"
     assert key_problem("OpenAI API error: RateLimitError (HTTP 429, insufficient_quota): x") == "no_credit"
     assert key_problem("OpenAI API error: APITimeoutError") is None
+    assert key_problem("OpenAI API error: BadRequestError (HTTP 400, billing_hard_limit_reached): x") \
+        == "no_credit"
+    legacy = ("OpenAI API error: RateLimitError: Error code: 429 - {'error': {'message': 'You "
+              "exceeded your current quota', 'type': 'insufficient_quota', 'param': None, "
+              "'code': 'insufficient_quota'}}")
+    assert key_problem(legacy) == "no_credit"
     # The provider's message is never read.
     assert key_problem("OpenAI API error: NotFoundError (HTTP 404, model_not_found): "
                        "the model 'insufficient_quota' does not exist") is None
@@ -227,3 +233,26 @@ def test_non_finite_budget_or_price_is_refused(settings):
                 {"spend.prices": ["m=" + "9" * 400 + "/1/1"]}):
         with pytest.raises(ConfigError):
             validate(settings.with_layer("flag", bad))
+
+
+def test_an_accepted_reply_ends_an_outage(settings, tmp_path):
+    store = Store(tmp_path / "a.db")
+    _add(store, 100.0, run(None, None, outcome="error", detail=REFUSED))
+    _add(store, 200.0, run(500, 0, outcome="error", detail="empty reply"))
+    assert spend_view(store, settings)["key"]["problem"] is None
+
+
+def test_tiny_budget_and_budget_off(settings, tmp_path, sent):
+    store = _store(tmp_path, [(ts(2026, 11, 29, 21), run(0, 12_000_000))])
+    s = settings.with_layer("flag", {"alerts.url": URL, "spend.budget_usd": 100})
+    now = ts(2026, 11, 30)
+    assert asyncio.run(check(store, s, now)) == 1
+    assert asyncio.run(check(store, s.with_layer("flag", {"spend.budget_usd": 0}), now)) == 0
+    assert asyncio.run(check(store, s, now)) == 1   # set again: rearmed
+    empty = Store(tmp_path / "b.db")
+    assert spend_view(empty, s.with_layer("flag", {"spend.budget_usd": 1e-12}), now=now)["level"] == "ok"
+
+
+def test_duplicate_price_is_refused():
+    with pytest.raises(ValueError):
+        parse_prices(["m=1/1/1", "m=2/2/2"])

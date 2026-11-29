@@ -230,12 +230,14 @@ class Store:
             "GROUP BY model ORDER BY model", (since, until))
 
     def synth_errors_since_success(self, since: float = 0.0) -> list[dict[str, Any]]:
-        """The API errors of the synthesis after the newest success (and after `since`),
-        oldest first. Timeouts are not errors here: they say nothing about the key."""
+        """The API errors of the synthesis after the newest run that OpenAI accepted (a
+        success, or an unusable reply with token usage) and after `since`, oldest first.
+        Timeouts are not errors here: they say nothing about the key."""
         return self._all(
             "SELECT failure_detail, created_at FROM synth_runs "
             "WHERE outcome='error' AND created_at >= ? AND created_at > "
-            "COALESCE((SELECT MAX(created_at) FROM synth_runs WHERE outcome='success'), 0) "
+            "COALESCE((SELECT MAX(created_at) FROM synth_runs WHERE outcome='success' "
+            "OR input_tokens IS NOT NULL), 0) "
             "ORDER BY created_at", (since,))
 
     def finish_job(self, job_id: str, result: SwarmResult, result_md: str) -> None:

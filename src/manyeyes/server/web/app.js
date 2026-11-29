@@ -1595,9 +1595,9 @@ function viewStats(main) {
     const unpriced = sp.sources.reduce((a, x) => a + x.unpriced_runs, 0);
     const alerts = [];
     if (sp.key?.problem === "refused") alerts.push(h("p", { class: "notice notice-bad", role: "alert" },
-      h("b", null, "OpenAI refused the synthesis key (401). "), "Reviews finish without a synthesis. Put a new key in MANYEYES_SYNTH_OPENAI_API_KEY and restart the server. Last failure ", timeEl(sp.key.at), "."));
+      h("b", null, "OpenAI refused the synthesis key (401). "), "Reviews finish without a synthesis. Put a new key in MANYEYES_SYNTH_OPENAI_API_KEY and restart the server. Last failure ", timeEl(sp.key.at), ". This warning goes after the next synthesis that OpenAI accepts."));
     if (sp.key?.problem === "no_credit") alerts.push(h("p", { class: "notice notice-bad", role: "alert" },
-      h("b", null, "The synthesis credit is used up. "), "Reviews finish without a synthesis until the credit renews. Last failure ", timeEl(sp.key.at), "."));
+      h("b", null, "The synthesis credit is used up. "), "Reviews finish without a synthesis until the credit renews. Last failure ", timeEl(sp.key.at), ". This warning goes after the next synthesis that OpenAI accepts."));
     if (sp.level === "over") alerts.push(h("p", { class: "notice notice-bad", role: "alert" },
       h("b", null, `Budget reached: ${usd(sp.total_usd)} of ${usd(budget)}. `), "manyeyes does not stop at the budget: switch off the synthesis on the Settings page, or wait for the next period."));
     else if (sp.level === "warn") alerts.push(h("p", { class: "notice notice-warn", role: "alert" },
