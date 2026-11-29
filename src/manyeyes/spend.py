@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import math
 import re
 import time
 import weakref
@@ -44,7 +45,10 @@ def parse_prices(entries: list[str]) -> dict[str, tuple[float, float, float]]:
         m = _PRICE.match(e.strip())
         if not m:
             raise ValueError(f"spend.prices: {e!r} is not model=input/cached/output")
-        out[m.group(1)] = (float(m.group(2)), float(m.group(3)), float(m.group(4)))
+        price = (float(m.group(2)), float(m.group(3)), float(m.group(4)))
+        if not all(math.isfinite(x) for x in price):
+            raise ValueError(f"spend.prices: {e!r} has a price that is too large")
+        out[m.group(1)] = price
     return out
 
 
@@ -95,26 +99,39 @@ def synthesis_source(store: Store, prices: dict[str, tuple[float, float, float]]
             "_usd": usd, "runs": runs, "unpriced_runs": unpriced, "models": models}
 
 
+_REFUSED = re.compile(r"^OpenAI API error: (AuthenticationError\b|\w+ \(HTTP 401\b)")
+_NO_CREDIT = re.compile(r"^OpenAI API error: \w+ \(HTTP \d+, insufficient_quota\)")
+
+
 def key_problem(detail: str | None) -> str | None:
-    """'refused' for a 401, 'no_credit' for a used-up credit, else None."""
+    """'refused' for a 401, 'no_credit' for a used-up credit, else None.
+
+    Reads only the error type, the status and the error code at the start of the
+    text, never the provider's message."""
     d = detail or ""
-    if "AuthenticationError" in d or "HTTP 401" in d or "Error code: 401" in d:
+    if _REFUSED.match(d):
         return "refused"
-    if "insufficient_quota" in d:
+    if _NO_CREDIT.match(d):
         return "no_credit"
     return None
 
 
-def key_state(store: Store, since: float = 0.0) -> tuple[str | None, float | None]:
-    """(problem, time) of the newest key failure after the last successful synthesis.
+def key_state(store: Store, since: float = 0.0) -> dict[str, Any]:
+    """The key problem after the last successful synthesis (and after `since`).
 
-    A failure of another kind (a timeout) after it does not hide it: only a success
-    ends it. Runs before `since` (an earlier key) do not count."""
-    for r in store.synth_failures_since_success(since):
+    `problem` and `at` come from the newest key failure; `outage` is the time of the
+    first one, which names the outage for the alert. A failure of another kind
+    (a timeout) does not hide a key failure: only a successful synthesis ends it.
+    Runs before `since` (an earlier key) do not count."""
+    first = last = None
+    for r in store.synth_errors_since_success(since):   # oldest first
         problem = key_problem(r["failure_detail"])
         if problem:
-            return problem, r["created_at"]
-    return None, None
+            first = first or r
+            last = (r, problem)
+    if last is None:
+        return {"problem": None, "at": None, "outage": None}
+    return {"problem": last[1], "at": last[0]["created_at"], "outage": first["created_at"]}
 
 
 def spend_view(store: Store, settings: Settings, now: float | None = None) -> dict[str, Any]:
@@ -132,14 +149,19 @@ def spend_view(store: Store, settings: Settings, now: float | None = None) -> di
     warn = int(settings["spend.warn_percent"])
     level = "none"
     if budget > 0:
-        level = ("over" if total >= budget else
-                 "warn" if warn and total >= budget * warn / 100 else "ok")
-    problem, at = key_state(store, since or 0.0)
+        level = ("over" if _reached(total, budget) else
+                 "warn" if warn and _reached(total, budget * warn / 100) else "ok")
+    k = key_state(store, since or 0.0)
     return {"period": {"start": start, "end": end, "counted_from": counted_from},
             "budget_usd": budget, "warn_percent": warn, "total_usd": round(total, 4),
             "level": level, "sources": [{k: v for k, v in s.items() if k != "_usd"}
                                         for s in sources],
-            "key": {"problem": problem, "at": at}, "_total": total}
+            "key": {"problem": k["problem"], "at": k["at"]}, "_total": total}
+
+
+def _reached(total: float, line: float) -> bool:
+    """`total >= line`, with room for float error in a sum of many small costs."""
+    return total >= line - 1e-9
 
 
 def public_view(store: Store, settings: Settings) -> dict[str, Any]:
@@ -178,19 +200,21 @@ async def _spend_alerts(store: Store, settings: Settings, now: float | None) -> 
         return 0
     v = spend_view(store, settings, now)
     label = _period_label(v["period"]["start"])
-    states = store.alert_states()
-    for key in states:   # records of earlier periods
-        if key[0] == SPEND_ALERT and not key[2].startswith(label + " "):
-            store.clear_alert(*key)
     budget, total, shown = v["budget_usd"], v["_total"], v["total_usd"]
+    current = f"{label} budget={budget!r} "
+    states = store.alert_states()
+    for key in list(states):   # records of earlier periods or of another budget
+        if key[0] == SPEND_ALERT and not key[2].startswith(current):
+            store.clear_alert(*key)
+            del states[key]
     steps = [("warn", budget * v["warn_percent"] / 100)] if v["warn_percent"] else []
     steps.append(("over", budget))
     sent = 0
     for name, line in steps:
-        key = (SPEND_ALERT, "total", f"{label} {name} {budget:g}")
-        if total < line or key in states:
+        key = (SPEND_ALERT, "total", current + name)
+        if not _reached(total, line) or key in states:
             continue
-        if name == "warn" and total >= budget:   # the budget alert says more
+        if name == "warn" and _reached(total, budget):   # the budget alert says more
             store.set_alert(*key, None)
             continue
         title = (f"manyeyes: synthesis spend ${shown:.2f}, budget ${budget:g} reached"
@@ -206,14 +230,17 @@ async def _spend_alerts(store: Store, settings: Settings, now: float | None) -> 
 
 
 async def _key_alert(store: Store, settings: Settings) -> int:
-    """Once when OpenAI refuses the key or the credit is used up; again after a success."""
+    """Once per outage: from the first key failure after a success, until a success.
+    A switch between a refused key and a used-up credit in one outage sends nothing new."""
     from .alerts import send
-    problem, _ = key_state(store, parse_since(settings["spend.since"]) or 0.0)
+    k = key_state(store, parse_since(settings["spend.since"]) or 0.0)
+    problem = k["problem"]
+    window = f"outage {k['outage']!r}" if problem else None
     states = store.alert_states()
-    for key in states:   # a success (or a new key) ended the problem
-        if key[:2] == KEY_ALERT and key[2] != problem:
+    for key in states:   # a success ended the outage, or a new one began
+        if key[:2] == KEY_ALERT and key[2] != window:
             store.clear_alert(*key)
-    if problem is None or not settings["alerts.url"] or (*KEY_ALERT, problem) in states:
+    if problem is None or not settings["alerts.url"] or (*KEY_ALERT, window) in states:
         return 0
     if problem == "refused":
         title = "manyeyes: OpenAI refused the synthesis key (401)"
@@ -226,5 +253,5 @@ async def _key_alert(store: Store, settings: Settings) -> int:
                 "until the credit renews or is topped up.")
     if not await send(settings, title, body):
         return 0
-    store.set_alert(*KEY_ALERT, problem, None)
+    store.set_alert(*KEY_ALERT, window, None)
     return 1

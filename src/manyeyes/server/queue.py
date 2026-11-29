@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("manyeyes.queue")
 ALERTS_TIMEOUT_S = 90   # all quota alerts of one usage reading
+SPEND_CHECK_S = 15 * 60   # the spend and key alerts, besides after each synthesis
 
 
 _warned: set[tuple[str, str]] = set()
@@ -78,6 +79,7 @@ class Worker:
         self._retention: asyncio.Task | None = None
         self._updates: asyncio.Task | None = None
         self._usage: asyncio.Task | None = None
+        self._spend: asyncio.Task | None = None
         self.github = GitHubApp(settings)
         self._answers: set[asyncio.Task] = set()
         self._answering: set[str] = set()
@@ -120,6 +122,7 @@ class Worker:
         self._retention = asyncio.create_task(self._retention_loop(), name="manyeyes-retention")
         self._updates = asyncio.create_task(self._update_loop(), name="manyeyes-updates")
         self._usage = asyncio.create_task(self._usage_loop(), name="manyeyes-usage")
+        self._spend = asyncio.create_task(self._spend_loop(), name="manyeyes-spend")
         # Answers that a stop, a crash or a GitHub outage kept back go out now
         # (jobs that ended in the last day; a later answer would only confuse).
         for job_id in self.store.github_jobs_ended_since(time.time() - 86400):
@@ -130,7 +133,8 @@ class Worker:
 
     async def stop(self) -> None:
         self._stopping = True
-        loops = (self._loop, self._retention, self._updates, self._usage, *self.tasks.values(),
+        loops = (self._loop, self._retention, self._updates, self._usage, self._spend,
+                 *self.tasks.values(),
                  *self._answers)
         for t in loops:
             if t is not None:
@@ -347,6 +351,13 @@ class Worker:
         except Exception as e:  # noqa: BLE001 - the text can contain the address
             log.warning("spend alerts failed: %s", type(e).__name__)
 
+    async def _spend_loop(self) -> None:
+        """The spend and key checks on a timer too: a restart, a failed send or a job
+        that timed out loses no alert."""
+        while True:
+            await self._spend_check()
+            await asyncio.sleep(SPEND_CHECK_S)
+
     def _spend_checks(self) -> None:
         """Spend and key alerts after a synthesis, in the background: the job is done.
         The usage loop runs the same check too, so nothing is lost on a restart."""
@@ -381,7 +392,6 @@ class Worker:
                     await asyncio.wait_for(usage_alerts(self.store, s, windows), ALERTS_TIMEOUT_S)
                 except Exception as e:  # noqa: BLE001 - the text can contain the address
                     log.warning("quota alerts failed: %s", type(e).__name__)
-            await self._spend_check()
             await asyncio.sleep(minutes * 60)
 
     async def _retention_loop(self) -> None:

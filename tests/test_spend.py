@@ -77,8 +77,12 @@ def test_spend_counts_this_period_from_since(settings, tmp_path):
 
 def test_key_problems_are_named():
     assert key_problem("OpenAI API error: AuthenticationError: Error code: 401 - x") == "refused"
-    assert key_problem("OpenAI API error: RateLimitError: ... 'insufficient_quota' ...") == "no_credit"
+    assert key_problem("OpenAI API error: APIStatusError (HTTP 401): x") == "refused"
+    assert key_problem("OpenAI API error: RateLimitError (HTTP 429, insufficient_quota): x") == "no_credit"
     assert key_problem("OpenAI API error: APITimeoutError") is None
+    # The provider's message is never read.
+    assert key_problem("OpenAI API error: NotFoundError (HTTP 404, model_not_found): "
+                       "the model 'insufficient_quota' does not exist") is None
 
 
 def _recorder():
@@ -118,9 +122,10 @@ def test_spend_alerts_once_per_level_per_period(settings, tmp_path, sent):
     _add(store, ts(2026, 11, 29, 22), run(0, 2_000_000))   # $105
     assert asyncio.run(check(store, s, now)) == 1
     assert "budget $100 reached" in sent[1].headers["Title"]
-    # A higher budget rearms the alerts.
+    # A higher budget rearms the alerts, and so does the way back.
     s2 = s.with_layer("flag", {"spend.budget_usd": 110})
     assert asyncio.run(check(store, s2, now)) == 1 and "of $110" in sent[2].headers["Title"]
+    assert asyncio.run(check(store, s, now)) == 1 and "reached" in sent[3].headers["Title"]
     # A new period: the records of the old one go, and nothing is spent yet.
     assert asyncio.run(check(store, s, ts(2026, 12, 3))) == 0
     assert not [k for k in store.alert_states() if k[0] == "spend"]
@@ -179,6 +184,30 @@ def test_key_alert_once_until_a_success(settings, tmp_path, sent):
     _add(store, 400.0, bad)
     assert asyncio.run(check(store, s)) == 1   # refused again after a success: a new alert
     assert len(sent) == 2
+    # A used-up credit in the same outage sends nothing new.
+    _add(store, 500.0, run(None, None, outcome="error",
+                           detail="OpenAI API error: RateLimitError (HTTP 429, insufficient_quota): x"))
+    assert asyncio.run(check(store, s)) == 0
+    assert spend_view(store, s)["key"]["problem"] == "no_credit"
+
+
+def test_a_new_outage_between_checks_sends_an_alert(settings, tmp_path, sent):
+    store = Store(tmp_path / "a.db")
+    s = settings.with_layer("flag", {"alerts.url": URL})
+    bad = run(None, None, outcome="error", detail=REFUSED)
+    _add(store, 100.0, bad)
+    assert asyncio.run(check(store, s)) == 1
+    _add(store, 200.0, run(10, 10))   # a success and a new refusal before the next check
+    _add(store, 300.0, bad)
+    assert asyncio.run(check(store, s)) == 1
+
+
+def test_many_timeouts_do_not_hide_a_refusal(settings, tmp_path):
+    store = Store(tmp_path / "a.db")
+    _add(store, 100.0, run(None, None, outcome="error", detail=REFUSED))
+    for i in range(150):
+        _add(store, 200.0 + i, run(None, None, outcome="timeout", detail="timed out"))
+    assert spend_view(store, settings)["key"]["problem"] == "refused"
 
 
 def test_a_refusal_before_spend_since_is_an_old_key(settings, tmp_path):
@@ -193,7 +222,8 @@ def test_used_up_credit_is_named_from_the_error_code():
                        + "x" * 300) == "no_credit"
 
 
-def test_non_finite_budget_is_refused(settings):
-    for bad in ("nan", "inf"):
+def test_non_finite_budget_or_price_is_refused(settings):
+    for bad in ({"spend.budget_usd": "nan"}, {"spend.budget_usd": "inf"},
+                {"spend.prices": ["m=" + "9" * 400 + "/1/1"]}):
         with pytest.raises(ConfigError):
-            validate(settings.with_layer("flag", {"spend.budget_usd": bad}))
+            validate(settings.with_layer("flag", bad))
