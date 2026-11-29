@@ -1605,7 +1605,7 @@ function viewStats(main) {
     const meter = budget ? h("ul", { class: "bars-list usage-list" }, h("li", null,
       h("span", null, "This period"),
       h("span", { class: "track", role: "img", "aria-label": `${Math.round(pct)}% of the budget` },
-        h("span", { class: `fillbar ${sp.level === "ok" ? "ok" : "bad"}`, style: `display:block;width:${pct}%` })),
+        h("span", { class: `fillbar ${sp.level === "ok" ? "ok" : sp.level === "warn" ? "warn" : "bad"}`, style: `display:block;width:${pct}%` })),
       h("span", { class: "t-num" }, `${Math.round(pct)}%`),
       h("span", { class: "t-meta hide-xs" }, `of ${usd(budget)}`))) : null;
     const rows = sp.sources.map((x) => h("tr", null, h("th", { scope: "row" }, x.label || x.name),
@@ -1624,15 +1624,15 @@ function viewStats(main) {
     ], {
       note: h("p", { class: "t-meta" },
         `Credit period ${day(sp.period.start)} to ${day(lastDay)} (UTC)`,
-        sp.period.counted_from > sp.period.start ? `, counted from ${day(sp.period.counted_from)}` : "",
-        ". Tokens times the price per model; OpenAI's own count can differ a little."),
+        sp.period.counted_from >= sp.period.end ? ". Counting starts in a later period (spend.since)"
+          : sp.period.counted_from > sp.period.start ? `, counted from ${day(sp.period.counted_from)}` : "",
+        ". Tokens times the price per model: an estimate, and OpenAI's own count can differ a little."),
     });
   }
 
   async function load(animate) {
-    let s, u = null, sp = null;
-    try { u = await api("api/usage"); } catch { u = null; }
-    try { sp = await api("api/spend"); } catch { sp = null; }
+    let s;
+    const [u, sp] = await Promise.all([api("api/usage").catch(() => null), api("api/spend").catch(() => null)]);
     try { s = await api(`api/stats?days=${state.statsDays}`); } catch (e) {
       if (alive && e.status !== 401) failView(main, e, () => route());
       return;

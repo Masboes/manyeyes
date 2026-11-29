@@ -333,25 +333,24 @@ class Worker:
             except TimeoutError:
                 pass   # run_job recorded the job timeout
             else:
-                self._spend_checks(result.synth)
+                if result.synth is not None and result.synth.outcome != "skipped":
+                    self._spend_checks()
         finally:
             shutil.rmtree(work, ignore_errors=True)
             shutil.rmtree(ctx_dir, ignore_errors=True)
 
-    def _spend_checks(self, synth) -> None:
-        """Spend and key alerts after a synthesis, in the background: the job is done."""
-        if synth is None or synth.outcome == "skipped":
-            return
+    async def _spend_check(self) -> None:
+        from .. import spend
+        try:
+            s = effective_settings(self.base, self.store)
+            await asyncio.wait_for(spend.check(self.store, s), 2 * ALERTS_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 - the text can contain the address
+            log.warning("spend alerts failed: %s", type(e).__name__)
 
-        async def check() -> None:
-            from ..spend import key_alert, spend_alerts
-            try:
-                s = effective_settings(self.base, self.store)
-                await asyncio.wait_for(key_alert(self.store, s, synth), ALERTS_TIMEOUT_S)
-                await asyncio.wait_for(spend_alerts(self.store, s), ALERTS_TIMEOUT_S)
-            except Exception as e:  # noqa: BLE001 - the text can contain the address
-                log.warning("spend alerts failed: %s", type(e).__name__)
-        t = asyncio.create_task(check(), name="manyeyes-spend-alerts")
+    def _spend_checks(self) -> None:
+        """Spend and key alerts after a synthesis, in the background: the job is done.
+        The usage loop runs the same check too, so nothing is lost on a restart."""
+        t = asyncio.create_task(self._spend_check(), name="manyeyes-spend-alerts")
         self._answers.add(t)
         t.add_done_callback(self._answers.discard)
 
@@ -382,6 +381,7 @@ class Worker:
                     await asyncio.wait_for(usage_alerts(self.store, s, windows), ALERTS_TIMEOUT_S)
                 except Exception as e:  # noqa: BLE001 - the text can contain the address
                     log.warning("quota alerts failed: %s", type(e).__name__)
+            await self._spend_check()
             await asyncio.sleep(minutes * 60)
 
     async def _retention_loop(self) -> None:

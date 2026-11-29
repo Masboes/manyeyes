@@ -744,6 +744,7 @@ select.input {
 .bars-list .fillbar { height: 100%; background: var(--ink-3); }
 .bars-list .fillbar.ok { background: var(--cell-ok); }
 .bars-list .fillbar.bad { background: var(--cell-fail); }
+.bars-list .fillbar.warn { background: var(--blue-text); }
 .bars-list .t-num { text-align: right; color: var(--ink); }
 .usage-list li { grid-template-columns: 7rem minmax(0, 1fr) 3rem 8.5rem; }
 .usage-provider + .usage-provider { margin-top: 2rem; }

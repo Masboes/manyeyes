@@ -13,6 +13,7 @@ file `<data_dir>/secrets.env` (lowest-priority environment).
 """
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -409,7 +410,7 @@ def validate(s: Settings) -> None:
                  "limits.user_concurrent_jobs", "usage.interval_min"):
         if s[name] < 0:
             raise ConfigError(f"{name} must be 0 (off or no limit) or more")
-    if s["spend.budget_usd"] < 0:
+    if not math.isfinite(s["spend.budget_usd"]) or s["spend.budget_usd"] < 0:
         raise ConfigError("spend.budget_usd must be 0 (no budget) or more")
     if not 0 <= s["spend.warn_percent"] <= 100:
         raise ConfigError("spend.warn_percent must be 0 to 100")

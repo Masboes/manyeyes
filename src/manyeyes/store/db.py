@@ -229,10 +229,13 @@ class Store:
             "(input_tokens IS NOT NULL OR output_tokens IS NOT NULL) "
             "GROUP BY model ORDER BY model", (since, until))
 
-    def last_synth(self) -> dict[str, Any] | None:
-        """The newest synthesis that ran (not skipped)."""
-        return self._one("SELECT outcome, failure_detail, created_at FROM synth_runs "
-                         "WHERE outcome != 'skipped' ORDER BY created_at DESC LIMIT 1")
+    def synth_failures_since_success(self, since: float = 0.0) -> list[dict[str, Any]]:
+        """The failed syntheses after the newest successful one (and after `since`), newest first."""
+        return self._all(
+            "SELECT outcome, failure_detail, created_at FROM synth_runs "
+            "WHERE outcome NOT IN ('success', 'skipped') AND created_at >= ? AND created_at > "
+            "COALESCE((SELECT MAX(created_at) FROM synth_runs WHERE outcome='success'), 0) "
+            "ORDER BY created_at DESC LIMIT 100", (since,))
 
     def finish_job(self, job_id: str, result: SwarmResult, result_md: str) -> None:
         s = result.synth

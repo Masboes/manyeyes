@@ -16,15 +16,16 @@ manyeyes never falls back to another key, so a person must act.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import re
 import time
+import weakref
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .config import Settings
-    from .engine.models import SynthRun
     from .store.db import Store
 
 log = logging.getLogger("manyeyes.spend")
@@ -91,48 +92,87 @@ def synthesis_source(store: Store, prices: dict[str, tuple[float, float, float]]
         else:
             usd += m_usd
     return {"name": "synthesis", "label": "Synthesis (OpenAI API)", "usd": round(usd, 4),
-            "runs": runs, "unpriced_runs": unpriced, "models": models}
+            "_usd": usd, "runs": runs, "unpriced_runs": unpriced, "models": models}
 
 
 def key_problem(detail: str | None) -> str | None:
     """'refused' for a 401, 'no_credit' for a used-up credit, else None."""
     d = detail or ""
-    if "AuthenticationError" in d or "Error code: 401" in d:
+    if "AuthenticationError" in d or "HTTP 401" in d or "Error code: 401" in d:
         return "refused"
     if "insufficient_quota" in d:
         return "no_credit"
     return None
 
 
+def key_state(store: Store, since: float = 0.0) -> tuple[str | None, float | None]:
+    """(problem, time) of the newest key failure after the last successful synthesis.
+
+    A failure of another kind (a timeout) after it does not hide it: only a success
+    ends it. Runs before `since` (an earlier key) do not count."""
+    for r in store.synth_failures_since_success(since):
+        problem = key_problem(r["failure_detail"])
+        if problem:
+            return problem, r["created_at"]
+    return None, None
+
+
 def spend_view(store: Store, settings: Settings, now: float | None = None) -> dict[str, Any]:
-    """The spend of this credit period, for the API and the alerts."""
+    """The spend of this credit period, for the API and the alerts.
+
+    `total_usd` is rounded for display; `_total` (not for the API) is exact."""
     now = time.time() if now is None else now
     start, end = period(int(settings["spend.period_day"]), now)
     since = parse_since(settings["spend.since"])
     counted_from = max(start, since) if since else start
     sources = [synthesis_source(store, parse_prices(settings["spend.prices"]),
                                 counted_from, end)]
-    total = round(sum(s["usd"] for s in sources), 4)
+    total = sum(s["_usd"] for s in sources)
     budget = float(settings["spend.budget_usd"])
     warn = int(settings["spend.warn_percent"])
     level = "none"
     if budget > 0:
         level = ("over" if total >= budget else
                  "warn" if warn and total >= budget * warn / 100 else "ok")
-    last = store.last_synth()
-    problem = key_problem(last["failure_detail"]) if last and last["outcome"] != "success" else None
+    problem, at = key_state(store, since or 0.0)
     return {"period": {"start": start, "end": end, "counted_from": counted_from},
-            "budget_usd": budget, "warn_percent": warn, "total_usd": total, "level": level,
-            "sources": sources,
-            "key": {"problem": problem, "at": last["created_at"] if problem else None}}
+            "budget_usd": budget, "warn_percent": warn, "total_usd": round(total, 4),
+            "level": level, "sources": [{k: v for k, v in s.items() if k != "_usd"}
+                                        for s in sources],
+            "key": {"problem": problem, "at": at}, "_total": total}
+
+
+def public_view(store: Store, settings: Settings) -> dict[str, Any]:
+    return {k: v for k, v in spend_view(store, settings).items() if not k.startswith("_")}
 
 
 def _period_label(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, dt.UTC).strftime("%Y-%m-%d")
 
 
-async def spend_alerts(store: Store, settings: Settings, now: float | None = None) -> int:
-    """Alert once per period at the warn level and once at the budget. Returns the alerts sent."""
+# One check at a time: two jobs that end together must not both send an alert.
+_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary())
+
+
+def _lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    if loop not in _locks:
+        _locks[loop] = asyncio.Lock()
+    return _locks[loop]
+
+
+async def check(store: Store, settings: Settings, now: float | None = None) -> int:
+    """Send the key and spend alerts that the database calls for. Returns the alerts sent.
+
+    It reads all it needs from the database, so it can run after each job and again
+    on a timer (a restart or a failed send loses nothing)."""
+    async with _lock():
+        return await _key_alert(store, settings) + await _spend_alerts(store, settings, now)
+
+
+async def _spend_alerts(store: Store, settings: Settings, now: float | None) -> int:
+    """Once per period at the warn level and once at the budget. A new budget rearms both."""
     from .alerts import send
     if not settings["alerts.url"] or float(settings["spend.budget_usd"]) <= 0:
         return 0
@@ -140,23 +180,23 @@ async def spend_alerts(store: Store, settings: Settings, now: float | None = Non
     label = _period_label(v["period"]["start"])
     states = store.alert_states()
     for key in states:   # records of earlier periods
-        if key[0] == SPEND_ALERT and not key[2].startswith(label):
+        if key[0] == SPEND_ALERT and not key[2].startswith(label + " "):
             store.clear_alert(*key)
-    budget, total = v["budget_usd"], v["total_usd"]
+    budget, total, shown = v["budget_usd"], v["_total"], v["total_usd"]
     steps = [("warn", budget * v["warn_percent"] / 100)] if v["warn_percent"] else []
     steps.append(("over", budget))
     sent = 0
     for name, line in steps:
-        key = (SPEND_ALERT, "total", f"{label} {name}")
+        key = (SPEND_ALERT, "total", f"{label} {name} {budget:g}")
         if total < line or key in states:
             continue
         if name == "warn" and total >= budget:   # the budget alert says more
             store.set_alert(*key, None)
             continue
-        title = (f"manyeyes: synthesis spend ${total:.2f}, budget ${budget:.0f} reached"
+        title = (f"manyeyes: synthesis spend ${shown:.2f}, budget ${budget:g} reached"
                  if name == "over" else
-                 f"manyeyes: synthesis spend ${total:.2f} of ${budget:.0f}")
-        body = (f"The synthesis spent ${total:.2f} in the credit period that started "
+                 f"manyeyes: synthesis spend ${shown:.2f} of ${budget:g}")
+        body = (f"The synthesis spent about ${shown:.2f} in the credit period that started "
                 f"{label} (budget ${budget:.2f}). The period ends "
                 f"{_period_label(v['period']['end'])}. manyeyes does not stop at the budget.")
         if await send(settings, title, body):
@@ -165,20 +205,16 @@ async def spend_alerts(store: Store, settings: Settings, now: float | None = Non
     return sent
 
 
-async def key_alert(store: Store, settings: Settings, synth: SynthRun | None) -> bool:
-    """Alert when OpenAI refuses the key or the credit is used up; once, until a success."""
+async def _key_alert(store: Store, settings: Settings) -> int:
+    """Once when OpenAI refuses the key or the credit is used up; again after a success."""
     from .alerts import send
-    if synth is None or synth.outcome == "skipped":
-        return False
+    problem, _ = key_state(store, parse_since(settings["spend.since"]) or 0.0)
     states = store.alert_states()
-    if synth.outcome == "success":
-        for key in states:
-            if key[:2] == KEY_ALERT:
-                store.clear_alert(*key)
-        return False
-    problem = key_problem(synth.failure_detail)
+    for key in states:   # a success (or a new key) ended the problem
+        if key[:2] == KEY_ALERT and key[2] != problem:
+            store.clear_alert(*key)
     if problem is None or not settings["alerts.url"] or (*KEY_ALERT, problem) in states:
-        return False
+        return 0
     if problem == "refused":
         title = "manyeyes: OpenAI refused the synthesis key (401)"
         body = ("Reviews finish without a synthesis. Put a new key in "
@@ -189,6 +225,6 @@ async def key_alert(store: Store, settings: Settings, synth: SynthRun | None) ->
         body = ("OpenAI answered insufficient_quota. Reviews finish without a synthesis "
                 "until the credit renews or is topped up.")
     if not await send(settings, title, body):
-        return False
+        return 0
     store.set_alert(*KEY_ALERT, problem, None)
-    return True
+    return 1

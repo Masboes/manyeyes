@@ -9,7 +9,7 @@ import pytest
 from manyeyes import alerts
 from manyeyes.config import ConfigError, validate
 from manyeyes.engine.models import SynthRun, Usage
-from manyeyes.spend import cost, key_alert, key_problem, parse_prices, period, spend_alerts, spend_view
+from manyeyes.spend import check, cost, key_problem, parse_prices, period, spend_view
 from manyeyes.store.db import Store
 
 URL = "https://ntfy.example/topic-abc"
@@ -101,50 +101,99 @@ def sent(monkeypatch):
     return got
 
 
+def _add(store, when, r):
+    store.record_synth(None, r)
+    store._write("UPDATE synth_runs SET created_at=? "
+                 "WHERE rowid=(SELECT MAX(rowid) FROM synth_runs)", (when,))
+
+
 def test_spend_alerts_once_per_level_per_period(settings, tmp_path, sent):
     store = _store(tmp_path, [(ts(2026, 11, 29, 21), run(0, 8_500_000))])   # $85
     s = settings.with_layer("flag", {"alerts.url": URL, "spend.period_day": 2,
                                      "spend.budget_usd": 100})
     now = ts(2026, 11, 30)
-    assert asyncio.run(spend_alerts(store, s, now)) == 1
-    assert asyncio.run(spend_alerts(store, s, now)) == 0
+    assert asyncio.run(check(store, s, now)) == 1
+    assert asyncio.run(check(store, s, now)) == 0
     assert "of $100" in sent[0].headers["Title"]
-    store.record_synth(None, run(0, 2_000_000))   # $105
-    assert asyncio.run(spend_alerts(store, s, now)) == 1
+    _add(store, ts(2026, 11, 29, 22), run(0, 2_000_000))   # $105
+    assert asyncio.run(check(store, s, now)) == 1
     assert "budget $100 reached" in sent[1].headers["Title"]
+    # A higher budget rearms the alerts.
+    s2 = s.with_layer("flag", {"spend.budget_usd": 110})
+    assert asyncio.run(check(store, s2, now)) == 1 and "of $110" in sent[2].headers["Title"]
     # A new period: the records of the old one go, and nothing is spent yet.
-    assert asyncio.run(spend_alerts(store, s, ts(2026, 12, 3))) == 0
+    assert asyncio.run(check(store, s, ts(2026, 12, 3))) == 0
     assert not [k for k in store.alert_states() if k[0] == "spend"]
 
 
 def test_a_jump_past_the_budget_sends_one_alert(settings, tmp_path, sent):
     store = _store(tmp_path, [(ts(2026, 11, 29, 21), run(0, 12_000_000))])
     s = settings.with_layer("flag", {"alerts.url": URL, "spend.budget_usd": 100})
-    assert asyncio.run(spend_alerts(store, s, ts(2026, 11, 30))) == 1
-    assert asyncio.run(spend_alerts(store, s, ts(2026, 11, 30))) == 0
+    assert asyncio.run(check(store, s, ts(2026, 11, 30))) == 1
+    assert asyncio.run(check(store, s, ts(2026, 11, 30))) == 0
     assert "reached" in sent[0].headers["Title"]
+
+
+def test_overlapping_checks_send_one_alert(settings, tmp_path, sent):
+    store = _store(tmp_path, [(ts(2026, 11, 29, 21), run(0, 12_000_000))])
+    s = settings.with_layer("flag", {"alerts.url": URL, "spend.budget_usd": 100})
+
+    async def both():
+        return await asyncio.gather(*(check(store, s, ts(2026, 11, 30)) for _ in range(3)))
+    assert sum(asyncio.run(both())) == 1 and len(sent) == 1
+
+
+def test_compare_before_rounding(settings, tmp_path, sent):
+    store = _store(tmp_path, [(ts(2026, 11, 29, 21), run(0, 99_999))])   # $0.99999
+    s = settings.with_layer("flag", {"alerts.url": URL, "spend.budget_usd": 1,
+                                     "spend.warn_percent": 0})
+    assert spend_view(store, s, now=ts(2026, 11, 30))["level"] == "ok"
+    assert asyncio.run(check(store, s, ts(2026, 11, 30))) == 0
 
 
 def test_no_budget_no_spend_alert(settings, tmp_path, sent):
     store = _store(tmp_path, [(ts(2026, 11, 29, 21), run(0, 50_000_000))])
     s = settings.with_layer("flag", {"alerts.url": URL})
-    assert asyncio.run(spend_alerts(store, s, ts(2026, 11, 30))) == 0
+    assert asyncio.run(check(store, s, ts(2026, 11, 30))) == 0
     assert spend_view(store, s, now=ts(2026, 11, 30))["level"] == "none"
+
+
+REFUSED = "OpenAI API error: AuthenticationError (HTTP 401): Error code: 401 - bad key"
 
 
 def test_key_alert_once_until_a_success(settings, tmp_path, sent):
     store = Store(tmp_path / "a.db")
     s = settings.with_layer("flag", {"alerts.url": URL})
-    bad = run(None, None, outcome="error",
-              detail="OpenAI API error: AuthenticationError: Error code: 401 - bad key")
-    store.record_synth(None, bad)
-    assert asyncio.run(key_alert(store, s, bad))
-    assert not asyncio.run(key_alert(store, s, bad))
+    bad = run(None, None, outcome="error", detail=REFUSED)
+    _add(store, 100.0, bad)
+    assert asyncio.run(check(store, s)) == 1
+    assert asyncio.run(check(store, s)) == 0
     assert "401" in sent[0].headers["Title"]
     assert spend_view(store, s)["key"]["problem"] == "refused"
-    ok = run(10, 10)
-    store.record_synth(None, ok)
-    assert not asyncio.run(key_alert(store, s, ok))
+    # A timeout after the refusal does not hide it.
+    _add(store, 200.0, run(None, None, outcome="timeout", detail="synthesis timed out"))
+    assert spend_view(store, s)["key"] == {"problem": "refused", "at": 100.0}
+    _add(store, 300.0, run(10, 10))
+    assert asyncio.run(check(store, s)) == 0
     assert spend_view(store, s)["key"]["problem"] is None
-    assert asyncio.run(key_alert(store, s, bad))   # refused again: a new alert
+    _add(store, 400.0, bad)
+    assert asyncio.run(check(store, s)) == 1   # refused again after a success: a new alert
     assert len(sent) == 2
+
+
+def test_a_refusal_before_spend_since_is_an_old_key(settings, tmp_path):
+    store = Store(tmp_path / "a.db")
+    _add(store, ts(2026, 11, 29, 20), run(None, None, outcome="error", detail=REFUSED))
+    s = settings.with_layer("flag", {"spend.since": "2026-11-30"})
+    assert spend_view(store, s, now=ts(2026, 11, 30, 1))["key"]["problem"] is None
+
+
+def test_used_up_credit_is_named_from_the_error_code():
+    assert key_problem("OpenAI API error: RateLimitError (HTTP 429, insufficient_quota): "
+                       + "x" * 300) == "no_credit"
+
+
+def test_non_finite_budget_is_refused(settings):
+    for bad in ("nan", "inf"):
+        with pytest.raises(ConfigError):
+            validate(settings.with_layer("flag", {"spend.budget_usd": bad}))

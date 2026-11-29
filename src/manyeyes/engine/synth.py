@@ -241,8 +241,13 @@ async def synthesize(prompt: str, runs: list[ReviewerRun], settings: Settings,
                         failure_detail=f"synthesis timed out after {int(timeout)}s")
     except Exception as e:  # noqa: BLE001 - never fatal
         # Never echo request details: the SDK error can carry headers.
+        # The status and the error code first: the message is cut, and they say whether
+        # the key was refused or the credit is used up.
+        status, code = getattr(e, "status_code", None), getattr(e, "code", None)
+        tag = (f" (HTTP {status}{f', {code}' if isinstance(code, str) and code.isidentifier() else ''})"
+               if isinstance(status, int) else "")
         return SynthRun(model, "error", duration_s=round(time.monotonic() - start, 1),
-                        failure_detail=f"OpenAI API error: {type(e).__name__}: "
+                        failure_detail=f"OpenAI API error: {type(e).__name__}{tag}: "
                                        f"{str(e)[:300]}")
     finally:
         await client.close()
