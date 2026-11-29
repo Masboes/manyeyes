@@ -279,6 +279,14 @@ def create_router(settings: Settings, store: Store, worker: Worker, auth: Auth) 
             out["history"] = [r for r in rows if not r["error"]]
         return out
 
+    @api.get("/spend")
+    def get_spend(c: Caller = Depends(caller)) -> dict[str, Any]:
+        """The spend of the synthesis key in this credit period (tokens times price).
+        For the people who may change settings (all, while auth.admins is empty)."""
+        from ..spend import public_view
+        require_manager(c)
+        return public_view(store, current())
+
     @api.get("/stats")
     def get_stats(days: int = 30, c: Caller = Depends(caller)) -> dict[str, Any]:
         since = time.time() - max(1, min(days, 3650)) * 86400

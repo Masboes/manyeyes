@@ -212,10 +212,33 @@ class Store:
 
     def record_synth(self, job_id: str | None, s: SynthRun) -> None:
         self._write(
-            "INSERT INTO synth_runs (job_id, model, duration_s, input_tokens, output_tokens, "
-            "reasoning_tokens, outcome, failure_detail, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (job_id, s.model, s.duration_s, s.usage.input_tokens, s.usage.output_tokens,
-             s.usage.reasoning_tokens, s.outcome, s.failure_detail or None, time.time()))
+            "INSERT INTO synth_runs (job_id, model, duration_s, input_tokens, "
+            "cached_input_tokens, output_tokens, reasoning_tokens, outcome, failure_detail, "
+            "created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (job_id, s.model, s.duration_s, s.usage.input_tokens, s.usage.cached_input_tokens,
+             s.usage.output_tokens, s.usage.reasoning_tokens, s.outcome,
+             s.failure_detail or None, time.time()))
+
+    def synth_spend_rows(self, since: float, until: float) -> list[dict[str, Any]]:
+        """Per model: the synthesis runs that used tokens, and their tokens."""
+        return self._all(
+            "SELECT model, COUNT(*) AS runs, SUM(input_tokens) AS input_tokens, "
+            "SUM(cached_input_tokens) AS cached_input_tokens, "
+            "SUM(output_tokens) AS output_tokens FROM synth_runs "
+            "WHERE created_at>=? AND created_at<? AND "
+            "(input_tokens IS NOT NULL OR output_tokens IS NOT NULL) "
+            "GROUP BY model ORDER BY model", (since, until))
+
+    def synth_errors_since_success(self, since: float = 0.0) -> list[dict[str, Any]]:
+        """The API errors of the synthesis after the newest run that OpenAI accepted (a
+        success, or an unusable reply with token usage) and after `since`, oldest first.
+        Timeouts are not errors here: they say nothing about the key."""
+        return self._all(
+            "SELECT failure_detail, created_at FROM synth_runs "
+            "WHERE outcome='error' AND created_at >= ? AND created_at > "
+            "COALESCE((SELECT MAX(created_at) FROM synth_runs WHERE outcome='success' "
+            "OR input_tokens IS NOT NULL), 0) "
+            "ORDER BY created_at", (since,))
 
     def finish_job(self, job_id: str, result: SwarmResult, result_md: str) -> None:
         s = result.synth

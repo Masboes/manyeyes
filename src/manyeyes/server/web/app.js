@@ -1583,9 +1583,56 @@ function viewStats(main) {
     });
   }
 
+  // The spend of the synthesis key in this credit period: one row per source.
+  function spendBlock(sp) {
+    if (!sp || !sp.sources) return null;
+    const day = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
+    const usd = (n) => `$${(n || 0).toFixed(2)}`;
+    const budget = sp.budget_usd || 0;
+    const pct = budget ? Math.min(100, (sp.total_usd / budget) * 100) : null;
+    const lastDay = sp.period.end - 86400;
+    const runs = sp.sources.reduce((a, x) => a + x.runs, 0);
+    const unpriced = sp.sources.reduce((a, x) => a + x.unpriced_runs, 0);
+    const alerts = [];
+    if (sp.key?.problem === "refused") alerts.push(h("p", { class: "notice notice-bad", role: "alert" },
+      h("b", null, "OpenAI refused the synthesis key (401). "), "Reviews finish without a synthesis. Put a new key in MANYEYES_SYNTH_OPENAI_API_KEY and restart the server. Last failure ", timeEl(sp.key.at), ". This warning goes after the next synthesis that OpenAI accepts."));
+    if (sp.key?.problem === "no_credit") alerts.push(h("p", { class: "notice notice-bad", role: "alert" },
+      h("b", null, "The synthesis credit is used up. "), "Reviews finish without a synthesis until the credit renews. Last failure ", timeEl(sp.key.at), ". This warning goes after the next synthesis that OpenAI accepts."));
+    if (sp.level === "over") alerts.push(h("p", { class: "notice notice-bad", role: "alert" },
+      h("b", null, `Budget reached: ${usd(sp.total_usd)} of ${usd(budget)}. `), "manyeyes does not stop at the budget: switch off the synthesis on the Settings page, or wait for the next period."));
+    else if (sp.level === "warn") alerts.push(h("p", { class: "notice notice-warn", role: "alert" },
+      h("b", null, `Near the budget: ${usd(sp.total_usd)} of ${usd(budget)}. `), `The period ends after ${day(lastDay)}.`));
+    const meter = budget ? h("ul", { class: "bars-list usage-list" }, h("li", null,
+      h("span", null, "This period"),
+      h("span", { class: "track", role: "img", "aria-label": `${Math.round(pct)}% of the budget` },
+        h("span", { class: `fillbar ${sp.level === "ok" ? "ok" : sp.level === "warn" ? "warn" : "bad"}`, style: `display:block;width:${pct}%` })),
+      h("span", { class: "t-num" }, `${Math.round(pct)}%`),
+      h("span", { class: "t-meta hide-xs" }, `of ${usd(budget)}`))) : null;
+    const rows = sp.sources.map((x) => h("tr", null, h("th", { scope: "row" }, x.label || x.name),
+      h("td", { class: "num" }, `${fmtInt(x.runs)} runs`), h("td", { class: "num" }, usd(x.usd))));
+    const priced = runs - unpriced;
+    return block("Synthesis spend", [
+      ...alerts,
+      h("dl", { class: "figures" },
+        h("div", { vars: { i: 0 } }, h("dt", { class: "t-meta" }, "Spent this period"), h("dd", { class: "t-figure" }, usd(sp.total_usd)),
+          h("span", { class: "t-meta sub" }, budget ? `of ${usd(budget)}` : "no budget set")),
+        h("div", { vars: { i: 1 } }, h("dt", { class: "t-meta" }, "Syntheses"), h("dd", { class: "t-figure" }, fmtInt(runs)),
+          h("span", { class: "t-meta sub" }, priced ? `${usd(sp.total_usd / priced)} each on average` : "none yet"))),
+      meter,
+      h("table", { class: "kv" }, h("tbody", null, rows)),
+      unpriced ? h("p", { class: "t-meta" }, `${fmtInt(unpriced)} runs use a model without a price (spend.prices); they are not in the total.`) : null,
+    ], {
+      note: h("p", { class: "t-meta" },
+        `Credit period ${day(sp.period.start)} to ${day(lastDay)} (UTC)`,
+        sp.period.counted_from >= sp.period.end ? ". Counting starts in a later period (spend.since)"
+          : sp.period.counted_from > sp.period.start ? `, counted from ${day(sp.period.counted_from)}` : "",
+        ". Tokens times the price per model: an estimate, and OpenAI's own count can differ a little."),
+    });
+  }
+
   async function load(animate) {
-    let s, u = null;
-    try { u = await api("api/usage"); } catch { u = null; }
+    let s;
+    const [u, sp] = await Promise.all([api("api/usage").catch(() => null), api("api/spend").catch(() => null)]);
     try { s = await api(`api/stats?days=${state.statsDays}`); } catch (e) {
       if (alive && e.status !== 401) failView(main, e, () => route());
       return;
@@ -1610,6 +1657,7 @@ function viewStats(main) {
         fig("Jobs succeeded", fmtPct(j.success_rate), j.partial ? `${fmtInt(j.partial)} with a partial result` : "of the jobs that finished", 1),
         fig("Median run time", durFigure(j.run_s?.p50), j.run_s?.p90 != null ? `p90 ${fmtDur(j.run_s.p90)}, longest ${fmtDur(j.run_s.max)}` : null, 2),
         fig("Reviews succeeded", runsTotal ? fmtPct(runsOk / runsTotal) : "–", `${fmtInt(runsOk)} of ${fmtInt(runsTotal)} reviewer runs`, 3)),
+      spendBlock(sp),
       usageBlock(u, () => load(false)),
       block("Jobs", h("div", { class: "split" },
         h("div", null, h("p", { class: "t-meta", style: "margin-bottom:0.5rem" }, "By status"), bars(st, j.total, (k) => (k === "done" ? "ok" : k === "failed" ? "bad" : ""))),

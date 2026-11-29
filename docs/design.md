@@ -255,7 +255,7 @@ reviewer_runs   id, job_id, reviewer, instance, model, effort, started_at,
                 finished_at, duration_s, input_tokens, cached_input_tokens,
                 output_tokens, reasoning_tokens, outcome, failure_reason,
                 failure_detail, exit_code, review_md
-synth_runs      job_id, model, duration_s, input_tokens, output_tokens,
+synth_runs      job_id, model, duration_s, input_tokens, cached_input_tokens, output_tokens,
                 outcome, failure_detail
 users           github_login, first_seen, last_seen
 api_tokens      id, github_login, name, token_hash, created_at, last_used_at, revoked_at

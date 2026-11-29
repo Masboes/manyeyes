@@ -744,6 +744,7 @@ select.input {
 .bars-list .fillbar { height: 100%; background: var(--ink-3); }
 .bars-list .fillbar.ok { background: var(--cell-ok); }
 .bars-list .fillbar.bad { background: var(--cell-fail); }
+.bars-list .fillbar.warn { background: var(--blue-text); }
 .bars-list .t-num { text-align: right; color: var(--ink); }
 .usage-list li { grid-template-columns: 7rem minmax(0, 1fr) 3rem 8.5rem; }
 .usage-provider + .usage-provider { margin-top: 2rem; }
@@ -824,3 +825,8 @@ select.input {
 
 .set-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .set-fieldset:disabled { opacity: 0.72; }
+
+/* Spend and key warnings on the Stats page. */
+.notice.notice-warn, .notice.notice-bad { padding: 0.6rem 1rem 0.6rem 1.25rem; margin-bottom: 1.25rem; border-left-width: 3px; color: var(--ink); }
+.notice.notice-warn { border-color: var(--blue-text); background: var(--blue-soft); }
+.notice.notice-bad { border-color: var(--fail); background: var(--fail-tint); }
