@@ -86,6 +86,10 @@ def test_key_problems_are_named():
               "exceeded your current quota', 'type': 'insufficient_quota', 'param': None, "
               "'code': 'insufficient_quota'}}")
     assert key_problem(legacy) == "no_credit"
+    long = ("OpenAI API error: RateLimitError: Error code: 429 - {'error': {'message': 'You "
+            "exceeded your current quota, please check your plan and billing details. " + "x" * 120
+            + "', 'type': 'insufficient_quota', 'param': None, 'co")   # cut at 300
+    assert key_problem(long) == "no_credit"
     # The provider's message is never read.
     assert key_problem("OpenAI API error: NotFoundError (HTTP 404, model_not_found): "
                        "the model 'insufficient_quota' does not exist") is None

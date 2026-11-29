@@ -105,7 +105,8 @@ _REFUSED = re.compile(r"^OpenAI API error: (AuthenticationError\b|\w+ \(HTTP 401
 _NO_CREDIT = re.compile(
     r"^OpenAI API error: (\w+ \(HTTP \d+, (insufficient_quota|billing_hard_limit_reached)\)"
     # The form before 1.8.0: the SDK's own text, with the error body as a dict.
-    r"|RateLimitError: Error code: 429 - \{'error': \{[^{}]*'code': 'insufficient_quota')")
+    # It was cut at 300 characters, so the `type` field (before `code`) decides.
+    r"|RateLimitError: Error code: 429 - \{'error': \{[^{}]*'type': 'insufficient_quota')")
 
 
 def key_problem(detail: str | None) -> str | None:
@@ -260,7 +261,7 @@ async def _key_alert(store: Store, settings: Settings) -> int:
                 "manyeyes does not fall back to another key.")
     else:
         title = "manyeyes: the synthesis credit is used up"
-        body = ("OpenAI answered insufficient_quota. Reviews finish without a synthesis "
+        body = ("OpenAI says the credit or the spend limit is used up. Reviews finish without a synthesis "
                 "until the credit renews or is topped up.")
     if not await send(settings, title, body):
         return 0
